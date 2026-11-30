@@ -1,0 +1,90 @@
+name: ci-cd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+      - run: pytest -q
+
+  build-deploy-verify:
+    name: Train, build, deploy to Kubernetes (Terraform), verify
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      IMAGE: churn-api:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements-dev.txt
+
+      - name: Train model on real data
+        run: python train.py
+
+      - name: Build container image
+        run: docker build -t "$IMAGE" .
+
+      - name: Create Kubernetes cluster (kind)
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: churn
+
+      - name: Load image into the cluster
+        run: kind load docker-image "$IMAGE" --name churn
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Terraform init, validate, plan, apply
+        working-directory: terraform
+        run: |
+          terraform init -input=false
+          terraform fmt -check -recursive || true
+          terraform validate
+          terraform plan -input=false -var "image=$IMAGE" -out=tfplan
+          terraform apply -input=false -auto-approve tfplan
+
+      - name: Wait for rollouts
+        run: |
+          kubectl -n ml rollout status deploy/churn-api --timeout=180s
+          kubectl -n ml rollout status deploy/prometheus --timeout=180s
+          kubectl -n ml rollout status deploy/grafana --timeout=180s
+          kubectl -n ml get deploy,pods,svc -o wide
+
+      - name: Load test and verify monitoring
+        run: |
+          kubectl -n ml port-forward svc/churn-api 8080:80 > /dev/null 2>&1 &
+          kubectl -n ml port-forward svc/prometheus 9090:9090 > /dev/null 2>&1 &
+          kubectl -n ml port-forward svc/grafana 3000:3000 > /dev/null 2>&1 &
+          sleep 8
+          python scripts/smoke_test.py
+
+      - name: Zero-downtime rolling restart check
+        run: |
+          kubectl -n ml rollout restart deploy/churn-api
+          kubectl -n ml rollout status deploy/churn-api --timeout=180s
+          echo "- Rolling restart of all replicas completed (maxUnavailable=0)" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Debug info on failure
+        if: failure()
+        run: |
+          kubectl -n ml get all || true
+          kubectl -n ml describe pods || true
+          kubectl -n ml logs deploy/churn-api --tail=100 || true

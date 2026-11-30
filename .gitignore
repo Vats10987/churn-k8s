@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+model/
+terraform/.terraform/
+terraform/*.tfstate*
+terraform/tfplan
